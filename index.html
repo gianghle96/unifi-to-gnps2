@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UNIFI → GNPS2 | MGF converter</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f7f8;color:#172b35;font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}main{max-width:800px;margin:48px auto;padding:0 22px}h1{font-size:clamp(27px,5vw,39px);line-height:1.15;margin:0 0 12px;letter-spacing:-1px}h2{font-size:19px;margin:0 0 12px}p{margin:8px 0;color:#435766}.panel{background:white;border:1px solid #dce5e8;border-radius:14px;padding:24px;margin:22px 0;box-shadow:0 5px 20px #0d344911}.drop{display:block;border:2px dashed #8ab5bc;border-radius:10px;padding:23px;text-align:center;background:#f6fbfc;cursor:pointer}.drop:hover,.drop.drag{background:#e2f2f4}.drop strong{display:block;color:#12676e}input[type=file]{max-width:100%;margin:12px 0}select,button{font:inherit;border-radius:8px}select{display:block;width:100%;padding:11px;border:1px solid #afc4c9;background:white;color:#172b35}button{border:0;padding:12px 22px;background:#086b70;color:white;font-weight:650;cursor:pointer}button:disabled{opacity:.45;cursor:not-allowed}button:not(:disabled):hover{background:#075258}.hint{font-size:13px;color:#526d77}label{font-size:14px;font-weight:650;display:block;margin:18px 0 6px}.result{padding:16px 0;border-top:1px solid #dce5e8;word-break:break-word}.result:first-child{border-top:0}.result p{font-size:14px}.result strong{font-size:15px}.download{display:inline-block;background:#e3f4ef;border:1px solid #a3dbcc;border-radius:8px;padding:7px 14px;text-decoration:none;font-weight:650;color:#075a48}.warning{color:#86581a;font-size:13px}.error{color:#a02a30}.small{font-size:13px}.steps{margin:8px 0;padding-left:23px}.steps li{padding:3px 0}#status{margin-left:10px;font-size:14px;color:#526d77}#results:empty{display:none}footer{font-size:13px;color:#526d77;padding-bottom:24px}
+</style>
+</head>
+<body>
+<main>
+<header><h1>UNIFI → GNPS2</h1><p>Chuẩn hóa file MGF xuất từ waters_connect UNIFI.</p></header>
+<section class="panel">
+  <h2>Chọn file MGF</h2>
+  <label class="drop" id="drop" for="files"><strong>Chọn hoặc kéo thả file .mgf</strong><input type="file" id="files" accept=".mgf" multiple><span class="hint">Hỗ trợ nhiều file; giữ nguyên file gốc.</span></label>
+  <p id="selected" class="hint">Chưa chọn file.</p>
+  <label for="mode">Chế độ điện tích</label>
+  <select id="mode">
+    <option value="keep" selected>Giữ nguyên CHARGE </option>
+    <option value="negative">Negative — sửa dấu CHARGE thành âm</option>
+    <option value="positive">Positive — sửa dấu CHARGE thành dương</option>
+  </select>
+  <p class="hint">Chỉ chọn Negative/Positive khi đã xác nhận polarity của dữ liệu gốc. Nếu chọn, công cụ đổi dấu nhưng không suy đoán độ lớn điện tích; CHARGE=0 vẫn là chưa xác định. Giữ nguyên là chế độ mặc định đã được đối chiếu với file chuẩn hóa trước đây.</p>
+  <div style="margin-top:20px"><button id="convert" disabled>Chuẩn hóa MGF</button><span id="status" role="status" aria-live="polite"></span></div>
+</section>
+<section id="results" class="panel" aria-live="polite"></section>
+<section class="panel">
+  <h2>Cách sử dụng</h2>
+  <ol class="steps">
+    <li>Xuất MGF từ UNIFI.</li><li>Chọn file và chế độ điện tích, nhấn <b>Chuẩn hóa MGF</b>.</li><li>Tải từng file có đuôi <b>_GNPS2.mgf</b> (hoặc _GNPS2_neg/_GNPS2_pos.mgf nếu đổi dấu).</li><li>Upload file đã chuẩn hóa vào GNPS2.</li>
+  </ol>
+  <p class="hint"><b>Điều được thay đổi:</b> đánh số SCANS liên tục từ 1, thêm TITLE/MSLEVEL/SEQ và giữ hai cột m/z, intensity. Giữ nguyên PEPMASS, RTINSECONDS (nếu có) và mọi peak m/z, intensity; bỏ các metadata không cần cho định dạng này. Không lọc mảnh ion, không xử lý lại phổ MSᴱ và không bảo đảm định danh nhiều hơn.</p>
+</section>
+<footer>Hoạt động offline • lhgiang@ump.edu.vn • Phiên bản 1.0</footer>
+</main>
+<script id="converter-core">
+"use strict";
+function normalizeMGF(source, mode="keep") {
+  if (!["keep","negative","positive"].includes(mode)) throw Error("Chế độ không hợp lệ.");
+  const lines = source.replace(/^\uFEFF/,"").split(/\r\n|\n|\r/);
+  const output = [];
+  let current=null, spectra=0, peaks=0, missingRT=0, missingCharge=0, changedCharge=0, skippedMetadata=0, abovePrecursorSpectra=0, allAbovePrecursorSpectra=0, chargeCounts={};
+  const numeric = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+  const fail=(i,msg)=>{throw Error("Dòng "+(i+1)+": "+msg);};
+  function isNumber(s) {return numeric.test(s) && Number.isFinite(Number(s));}
+  for(let i=0;i<lines.length;i++){
+    const l=lines[i].trim();
+    if(!l || /^[#;!]/.test(l)) continue;
+    if(/^BEGIN\s+IONS$/i.test(l)){
+      if(current) fail(i,"BEGIN IONS lồng nhau.");
+      current={fields:{},peaks:[],line:i}; continue;
+    }
+    if(/^END\s+IONS$/i.test(l)){
+      if(!current) fail(i,"END IONS không có BEGIN IONS.");
+      const f=current.fields;
+      if(!f.PEPMASS) fail(i,"Thiếu PEPMASS.");
+      const pm=f.PEPMASS.split(/\s+/);
+      if(!isNumber(pm[0]) || Number(pm[0])<=0 || (pm.length>1 && (!isNumber(pm[1]) || Number(pm[1])<0))) fail(i,"PEPMASS không hợp lệ.");
+      if(!current.peaks.length) fail(i,"Phổ không có peak; không tạo file thiếu phổ.");
+      if(f.MSLEVEL && f.MSLEVEL!=="2") fail(i,"File chứa phổ không phải MS/MS (MSLEVEL khác 2).");
+      if(f.RTINSECONDS && (!isNumber(f.RTINSECONDS)||Number(f.RTINSECONDS)<0)) fail(i,"RTINSECONDS không hợp lệ.");
+      let charge=f.CHARGE || "0";
+      if(!f.CHARGE) missingCharge++;
+      if(mode!=="keep"){
+        const m=charge.match(/^([+-]?)(\d+)([+-]?)$/);
+        if(!m || (m[1]&&m[3])) fail(i,"CHARGE không phải một điện tích đơn; không thể tự đổi dấu: "+charge);
+        if(Number(m[2])!==0){
+          const next=m[2]+(mode==="negative"?"-":"+");
+          if(next!==charge) changedCharge++;
+          charge=next;
+        }
+      }
+      chargeCounts[charge]=(chargeCounts[charge]||0)+1;
+      const above=current.peaks.reduce((n,p)=>n+(Number(p[0])>Number(pm[0])+0.02?1:0),0);
+      if(above) abovePrecursorSpectra++;
+      if(above===current.peaks.length) allAbovePrecursorSpectra++;
+      spectra++; peaks+=current.peaks.length;
+      const block=["BEGIN IONS","TITLE=SCAN="+spectra,"PEPMASS="+f.PEPMASS,"CHARGE="+charge,"MSLEVEL=2","SEQ=*..*","SCANS="+spectra];
+      if(f.RTINSECONDS) block.push("RTINSECONDS="+f.RTINSECONDS);
+      else missingRT++;
+      for(const p of current.peaks) block.push(p.join(" "));
+      block.push("END IONS");
+      output.push(block.join("\n"));
+      current=null; continue;
+    }
+    const meta=l.match(/^([A-Za-z][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if(meta){
+      const key=meta[1].toUpperCase(), value=meta[2].trim();
+      if(current && ["PEPMASS","CHARGE","RTINSECONDS","MSLEVEL"].includes(key)){
+        if(current.fields[key]!==undefined && current.fields[key]!==value) fail(i,"Metadata trùng và mâu thuẫn: "+key);
+        current.fields[key]=value;
+      }else if(!current && !["MASS"].includes(key)) {
+        // Do not silently ignore globally defined precursor/charge information.
+        if(["PEPMASS","CHARGE","RTINSECONDS","MSLEVEL"].includes(key)) fail(i,"Metadata toàn file chưa được hỗ trợ: "+key);
+        skippedMetadata++;
+      }else if(key!=="MASS") skippedMetadata++;
+      continue;
+    }
+    if(!current) fail(i,"Dữ liệu ngoài BEGIN/END IONS.");
+    const parts=l.split(/\s+/);
+    if(parts.length<2||!isNumber(parts[0])||!isNumber(parts[1])||Number(parts[0])<=0||Number(parts[1])<0) fail(i,"Dòng peak không hợp lệ.");
+    current.peaks.push(parts.slice(0,2));
+  }
+  if(current) throw Error("File kết thúc khi phổ vẫn chưa có END IONS.");
+  if(!spectra) throw Error("Không tìm thấy phổ MGF hợp lệ.");
+  return {text:output.join("\n\n")+"\n\n", stats:{spectra,peaks,missingRT,missingCharge,changedCharge,skippedMetadata,abovePrecursorSpectra,allAbovePrecursorSpectra,chargeCounts}};
+}
+</script>
+<script>
+"use strict";
+const fileInput=document.getElementById("files"), convert=document.getElementById("convert"), drop=document.getElementById("drop");
+const mode=document.getElementById("mode"), results=document.getElementById("results"), status=document.getElementById("status"), selected=document.getElementById("selected");
+let files=[], objectUrls=[];
+function choose(list){
+  files=Array.from(list).filter(f=>/\.mgf$/i.test(f.name));
+  selected.textContent=files.length ? files.map(f=>f.name+" ("+(f.size/1048576).toFixed(2)+" MB)").join(" • ") : "Chưa chọn file .mgf hợp lệ.";
+  convert.disabled=!files.length;
+}
+fileInput.addEventListener("change",()=>choose(fileInput.files));
+for(const ev of ["dragover","dragenter"]) drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add("drag")});
+for(const ev of ["dragleave","drop"]) drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove("drag")});
+drop.addEventListener("drop",e=>choose(e.dataTransfer.files));
+function element(tag,text,cls){const el=document.createElement(tag);el.textContent=text;if(cls)el.className=cls;return el}
+convert.addEventListener("click", async()=>{
+  convert.disabled=true;fileInput.disabled=true;mode.disabled=true;
+  for(const url of objectUrls) URL.revokeObjectURL(url);objectUrls=[];
+  results.replaceChildren();results.append(element("h2","Kết quả"));
+  const selection=files.slice(), chosenMode=mode.value;
+  const suffix=chosenMode==="negative"?"_GNPS2_neg":chosenMode==="positive"?"_GNPS2_pos":"_GNPS2";
+  let done=0, success=0;
+  for(const file of selection){
+    status.textContent="Đang xử lý "+(done+1)+"/"+selection.length+"…";
+    await new Promise(resolve=>setTimeout(resolve,0));
+    const row=element("div","","result");results.append(row);
+    try{
+      const result=normalizeMGF(await file.text(),chosenMode), s=result.stats;
+      const name=file.name.replace(/\.mgf$/i,"")+suffix+".mgf";
+      const blob=new Blob([result.text],{type:"text/plain;charset=utf-8"});
+      const url=URL.createObjectURL(blob);objectUrls.push(url);
+      row.append(element("strong",name),element("p",s.spectra.toLocaleString("vi-VN")+" phổ • "+s.peaks.toLocaleString("vi-VN")+" peak • CHARGE: "+Object.entries(s.chargeCounts).map(([k,v])=>k+" ("+v+")").join(", ")));
+      if(s.changedCharge) row.append(element("p","Đã đổi dấu điện tích của "+s.changedCharge+" phổ.","hint"));
+      if(s.missingCharge) row.append(element("p",s.missingCharge+" phổ thiếu CHARGE: ghi 0 (chưa xác định).","warning"));
+      if(s.missingRT) row.append(element("p",s.missingRT+" phổ thiếu RTINSECONDS; không tự điền.","warning"));
+      if(s.abovePrecursorSpectra) row.append(element("p","Kiểm tra chất lượng: "+s.abovePrecursorSpectra+"/"+s.spectra+" phổ có peak m/z > precursor + 0,02 Da; "+s.allAbovePrecursorSpectra+" phổ có tất cả peak cao hơn. Cần đánh giá nếu phổ được gán điện tích đơn; công cụ không xóa peak.","warning"));
+      const a=element("a","Tải file MGF đã chuẩn hóa","download");a.href=url;a.download=name;row.append(a);success++;
+    }catch(err){row.append(element("strong",file.name),element("p","Không chuyển đổi: "+err.message,"error"))}
+    done++;
+  }
+  status.textContent="Hoàn tất "+success+"/"+selection.length+" file.";
+  fileInput.disabled=false;mode.disabled=false;convert.disabled=!files.length;
+});
+</script>
+</body>
+</html>
